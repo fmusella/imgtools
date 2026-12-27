@@ -135,54 +135,128 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
 
 
 def _surface_voxels(image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> dict:
-    """ Voxels on both sides of the surface of a binary body image.
+    """ Find the two layers of voxels that touch the surface of a body, one on each side.
     
-    The body is the union of its voxels, each a box of size res centred on its voxel centre.
-    Its surface is made of the faces shared by a body voxel and a background voxel (face neighbours).
-    The image is padded with one background voxel, so a body cut by the crop is closed at the crop edge.
+    The surface of the body lies between these two layers. One slice of an image:
+
+        . . . . . . .
+        . . o o o . .       #  body edge: body voxels that touch the background
+        . o # # # o .       o  background edge: background voxels that touch the body
+        . o # x # o .       x  rest of the body
+        . o # # # o .       .  rest of the background
+        . . o o o . .
+        . . . . . . .
+
+    Two voxels touch if they share a face, not just an edge or a corner.
 
     Args:
         image (np.ndarray): binary image of the body, shape (n_x, n_y, n_z)
-        origin (np.ndarray): (3,) origin of the image, in voxels (voxel index = xyz / res - origin)
+        origin (np.ndarray): (3,) position of the image, in voxels: voxel index = round(xyz / res - origin)
         res (np.ndarray): (3,) voxel size along x, y, z
 
     Returns:
-        (dict): {'inner': (centres, tree), 'outer': (centres, tree)}, centres in physical units, shape (n, 3),
-            'inner' = body voxels with a background face neighbour, 'outer' = background voxels with a body face neighbour
+        (dict): 'body_edge' and 'background_edge', each with a tuple (centres, tree):
+            - centres (np.ndarray): (n, 3) x, y, z coordinates of the voxel centres, in the units of res
+            - tree (cKDTree): search tree of the same centres, to find quickly those close to a point
     """
-    img = np.pad(image.astype(bool), 1)
-    conn = ndimage.generate_binary_structure(3, 1)
-    sides = {'inner': img & ~ndimage.binary_erosion(img, conn),
-             'outer': ~img & ndimage.binary_dilation(img, conn)}
+    # Add one layer of background all around the image.
+    # If the body is cut by the border of the image, it then has a surface there too.
+    padded = np.pad(image.astype(bool), 1)
+    
+    # Count as neighbours only the 6 voxels that share a face
+    face_neighbours = ndimage.generate_binary_structure(3, 1)
+    
+    # Erosion removes the outermost layer of the body.
+    # The voxels it removed (in the body, but not in the eroded body) are the body edge.
+    eroded = ndimage.binary_erosion(padded, face_neighbours)
+    body_edge = padded & ~eroded
+    
+    # Dilation adds one layer around the body.
+    # The voxels it added (in the dilated body, but not in the body) are the background edge.
+    dilated = ndimage.binary_dilation(padded, face_neighbours)
+    background_edge = dilated & ~padded
+    
     surface = {}
-    for side, mask in sides.items():
-        # Remove the padding, then convert voxel indices to physical coordinates
-        centres = (np.argwhere(mask) - 1 + origin) * res
-        surface[side] = (centres, cKDTree(centres))
+    for name, layer in [('body_edge', body_edge), ('background_edge', background_edge)]:
+        
+        # Get the indices of the voxels in the layer, shape (n, 3).
+        # The padding moved all the indices up by 1, so subtract it to go back to the original image.
+        voxels = np.argwhere(layer) - 1
+        
+        # Convert the indices to x, y, z coordinates
+        centres = (voxels + origin) * res
+        
+        # A layer has thousands of voxels, and we will need the closest ones for each spot of the cell.
+        # A KD-tree organizes the centres by position, so it finds the closest ones to a point quickly,
+        # without calculating the distance to all of them.
+        tree = cKDTree(centres)
+        
+        surface[name] = (centres, tree)
+    
     return surface
 
+
 def _signed_surface_distance(point: np.ndarray, image: np.ndarray, origin: np.ndarray, res: np.ndarray, surface: dict) -> float:
-    """ Signed distance from a point to the surface of the voxelised body: > 0 outside, < 0 inside.
+    """ Distance from a point to the surface of a body: positive outside the body, negative inside.
     
-    The point is inside if the voxel it falls in, rint(point / res - origin), is a body voxel.
-    The distance is exact for the union of voxel boxes: the minimum point-to-box distance over the
-    boxes on the other side of the surface. The KD-tree on the box centres limits the boxes to test:
-    a box can beat the nearest centre only if its centre is closer than that plus half the voxel diagonal.
+    Voxels are treated as boxes, not as points, so the distance is to the faces of the voxels.
+    
+    Example along one axis, with voxels of 0.1. The body has 3 voxels, with centres 0.5, 0.6, 0.7,
+    so it goes from 0.45 to 0.75:
+        - point 0.30 is outside. The surface is at 0.45, so the distance is +0.15.
+          In the code: the closest body voxel has centre 0.5, and 0.5 - 0.30 - 0.05 (half voxel) = 0.15
+        - point 0.58 is inside. The closest side is at 0.45, so the distance is -0.13.
+          In the code: the closest background voxel has centre 0.4, and 0.58 - 0.4 - 0.05 = 0.13
 
     Args:
-        point (np.ndarray): (3,) x, y, z coordinates of the point, in physical units
-        image, origin, res: as in _surface_voxels
+        point (np.ndarray): (3,) x, y, z coordinates of the point
+        image, origin, res: same as in _surface_voxels
         surface (dict): output of _surface_voxels
 
     Returns:
-        (float): signed distance, in physical units
+        (float): signed distance, in the units of the coordinates
     """
-    ijk = np.rint(point / res - origin).astype(int)
-    inside = bool(np.all(ijk >= 0) and np.all(ijk < image.shape) and image[tuple(ijk)])
-    centres, tree = surface['outer'] if inside else surface['inner']
-    d_centre, _ = tree.query(point)
-    half = 0.5 * res
-    candidates = tree.query_ball_point(point, d_centre + np.linalg.norm(half) + 1e-9)
-    gap = np.maximum(np.abs(centres[candidates] - point) - half, 0.)
-    dist = np.sqrt((gap ** 2).sum(axis=1)).min()
-    return -dist if inside else dist
+    # Find the voxel that contains the point.
+    # In units of voxels the centres are whole numbers, so rounding gives the closest centre along each axis.
+    voxel = np.rint(point / res - origin).astype(int)
+    
+    # The point is inside the body if that voxel belongs to the body.
+    # A point out of the image is always outside.
+    in_image = np.all(voxel >= 0) and np.all(voxel < image.shape)
+    inside = in_image and image[tuple(voxel)] > 0
+    
+    # The surface is where the body meets the background. To reach it, a point inside the body has to go
+    # to the closest background voxel, and a point outside has to go to the closest body voxel.
+    if inside:
+        centres, tree = surface['background_edge']
+    else:
+        centres, tree = surface['body_edge']
+    
+    # Find the distance to the closest voxel centre
+    nearest_centre_dist, _ = tree.query(point)
+    
+    # The voxel with the closest centre may not be the voxel with the closest face, because voxels are
+    # boxes (often taller in z than in x, y). So take all the voxels that could have the closest face.
+    # A voxel extends from its centre by half of its diagonal at most. So if its centre is farther than
+    # the closest centre by more than that, its faces are also farther, and we can ignore it.
+    # (1e-9 is a small margin for rounding)
+    half_voxel = 0.5 * res
+    half_diagonal = np.linalg.norm(half_voxel)
+    candidates = tree.query_ball_point(point, nearest_centre_dist + half_diagonal + 1e-9)
+    
+    # For each candidate, get the distance between the point and the voxel centre along x, y, z
+    dist_to_centre_per_axis = np.abs(centres[candidates] - point)
+    
+    # Along each axis, the face of the voxel is half a voxel closer than its centre.
+    # If the result is negative, the point is already level with the voxel along that axis
+    # (for example at the same height in z), so there is nothing to travel along it: use 0.
+    dist_to_voxel_per_axis = np.maximum(dist_to_centre_per_axis - half_voxel, 0.)
+    
+    # Combine the three axes (Pythagoras), and keep the closest voxel
+    dist_to_voxel = np.sqrt((dist_to_voxel_per_axis ** 2).sum(axis=1))
+    dist = dist_to_voxel.min()
+    
+    # Points inside the body have a negative distance
+    if inside:
+        return -dist
+    return dist
