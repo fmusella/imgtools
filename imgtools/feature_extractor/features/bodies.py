@@ -25,11 +25,19 @@ AVAILABLE_METHODS = ['closest', 'TSA', 'surface']
 def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np.ndarray, _) -> np.ndarray:
     """ Calculate the distance of each spot to the provided nuclear body.
     
-    There are two ways to calculate the distance:
+    There are three ways to calculate the distance:
         1) 'closest': the distance to the closest body voxel is taken
         2) 'TSA': the distance is calculated as
                     dist = mean_i(exp(-d_i / delta))
             where d_i is the distance to the i-th body voxel and delta is a decay parameter.
+        3) 'surface': the signed distance from the exact spot position to the surface of the body
+            (the union of its voxels), > 0 outside and < 0 inside. The closest surface is taken,
+            whatever the number of separate bodies in the image.
+    
+    'closest' and 'TSA' round the spot to a voxel and need cubic voxels (one number as 'resolution').
+    'surface' also accepts one voxel size per axis (x, y, z), as in the bodies segmented from the IF images.
+    
+    Loci without spots, and all the loci of a cell where the body has no voxels, are left as NaN.
     
     If two or more spots are mapped to the same domain, the average of the values is taken.
 
@@ -37,9 +45,12 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
         cellID (str)
         cte (ChromatinTracingExperiment)
         config (dict): configuration dictionary with the following keys:
-            - 'bodies_file' (str): path to the HDF5 file containing the bodies data
+            - 'bodies_file' (str): path to the HDF5 file containing the bodies data. It must have:
+                * the attribute 'resolution', the voxel size in the units of the CTE coordinates,
+                * '<cellID>/origin', in voxels, so that voxel index = round(xyz / resolution - origin),
+                * '<cellID>/<body>/bimage', the binary image of the body, with axes x, y, z
             - 'body' (str): name of the body to use
-            - 'method' (str): method to use to calculate the distance, either 'closest' or 'TSA'
+            - 'method' (str): method to use to calculate the distance, either 'closest', 'TSA' or 'surface'
             - 'delta' (float, optional): parameter for the TSA method
         feat_arr (np.ndarray): initialized nan-valued array of shape (n_domains, n_traces) to store the feature values
         _*: not used, just to match the function signature
@@ -83,18 +94,19 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
         raise ValueError(f"Body {body} not found in the Bodies HDF5 file for cell {cellID}")
     
     # Get the body data for the cell:
-    #    1) res (float) - voxel resolution of the image
+    #    1) res (float, or np.ndarray[3] for 'surface') - voxel resolution of the image
     #    2) origin (np.ndarray[3]) - XYZ origins of the body's bounding box, in unit of voxels
     #    3) image (np.ndarray) - binary image of the body
     res = bodies_h5.attrs['resolution']
     origin = bodies_h5[cellID]['origin'][:]  # shape (3,)
     image = bodies_h5[cellID][body]['bimage'][:].astype(int)  # shape (n_x, n_y, n_z)
-    # 'surface' accepts a per-axis resolution (3,), the other methods assume isotropic voxels
-    if method != 'surface' and np.ndim(res) != 0:
-        raise ValueError(f"Method {method} needs a scalar resolution, got {res}")
     
     # Close the HDF5 file
     bodies_h5.close()
+    
+    # 'surface' accepts a per-axis resolution (3,), the other methods assume isotropic voxels
+    if method != 'surface' and np.ndim(res) != 0:
+        raise ValueError(f"Method {method} needs a scalar resolution, got {res}. Use the 'surface' method instead.")
     
     # Get the indices of the body voxels, i.e. the foreground
     body_indices = np.argwhere(image)
