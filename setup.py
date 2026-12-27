@@ -25,6 +25,7 @@ setup(
         'matplotlib>=3.7',
         "trimesh>=3.21.5",
         "scikit-learn>=1.0.2",
+        "scikit-image>=0.20",
         "pydantic>=2.4",
         "statsmodels>=0.13",
         "imbalanced-learn>=0.14",

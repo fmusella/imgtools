@@ -16,6 +16,7 @@ Then, install with conda-forge the following dependencies:
 conda install -c conda-forge \
     trimesh \
     scikit-learn \
+    scikit-image \
     pydantic \
     imbalanced-learn \
     xgboost \

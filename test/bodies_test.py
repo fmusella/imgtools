@@ -35,16 +35,16 @@ class TestBodies(unittest.TestCase):
             ((0, 0, 0), -0.125), ((0.2, 0, 0), -0.05), ((0, 0, 0.1), -0.025),  # inside
             ((0.25, 0, 0), 0), ((0, 0, -0.125), 0), ((0.25, 0.25, 0.125), 0),  # face and corner
         ]
-        for point, expected in points_dists:
-            self.assertAlmostEqual(surface_distance(point, image, np.zeros(3), res), expected, places=12)
+        points, expected = zip(*points_dists)
+        np.testing.assert_allclose(run_points(points, image, np.zeros(3), res), expected, rtol=0, atol=1e-12)
     
     def test_two_bodies(self) -> None:
         """ With two separate bodies, the closest one is taken."""
         image = np.zeros((21, 1, 1), dtype=int)
         image[0], image[20] = 1, 1
         res = np.ones(3)
-        for x, expected in [(4, 3.5), (9, 8.5), (12, 7.5), (19, 0.5), (20, -0.5)]:
-            self.assertAlmostEqual(surface_distance((x, 0, 0), image, np.zeros(3), res), expected, places=12)
+        points = [(4, 0, 0), (9, 0, 0), (12, 0, 0), (19, 0, 0), (20, 0, 0)]
+        np.testing.assert_allclose(run_points(points, image, np.zeros(3), res), [3.5, 8.5, 7.5, 0.5, -0.5], rtol=0, atol=1e-12)
     
     def test_image_border(self) -> None:
         """ A body cut by the image border is closed there, and spots can lie outside the image."""
@@ -56,8 +56,8 @@ class TestBodies(unittest.TestCase):
             ((-3, 2, 2), 2.5), ((2, 2, 104.5), 100), ((9, 2, 2), 6.5),  # outside the image
             ((5.5, 8.5, 2), 5),                                       # 3 in x, 4 in y
         ]
-        for point, expected in points_dists:
-            self.assertAlmostEqual(surface_distance(point, image, np.zeros(3), res), expected, places=12)
+        points, expected = zip(*points_dists)
+        np.testing.assert_allclose(run_points(points, image, np.zeros(3), res), expected, rtol=0, atol=1e-12)
     
     def test_random_bodies(self) -> None:
         """ Random bodies with uneven voxels and a fractional origin, against a brute-force calculation."""
@@ -71,7 +71,7 @@ class TestBodies(unittest.TestCase):
             points = rng.uniform((origin - 4) * RES, (origin + shape + 3) * RES, (300, 3))
             voxels = np.argwhere(image)[rng.integers(0, image.sum(), 100)]
             points = np.vstack([points, (voxels + rng.uniform(-0.5, 0.5, (100, 3)) + origin) * RES])
-            dists = [surface_distance(point, image, origin, RES) for point in points]
+            dists = run_points(points, image, origin, RES)
             expected = [brute_force_distance(point, image, origin, RES) for point in points]
             self.assertTrue(np.min(dists) < 0 < np.max(dists))
             np.testing.assert_allclose(dists, expected, rtol=0, atol=1e-10)
@@ -142,10 +142,20 @@ class TestBodies(unittest.TestCase):
         cte.close()
 
 
-def surface_distance(point: tuple, image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> float:
-    """ Signed distance of a point to the surface of the body."""
-    surface = bodies._surface_voxels(image, origin, res)
-    return bodies._signed_surface_distance(np.array(point, dtype=float), image, origin, res, surface)
+def run_points(points: list, image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> np.ndarray:
+    """ Run the feature on a cell with one spot per locus, and return the distance of each spot."""
+    n = len(points)
+    genome = Genome(assembly='mm10', chroms=np.array(['chr1']), lengths=np.array([100 * n]), origins=np.array([0]))
+    index = genome.bininfo_optimized(resolution=100)
+    trace = {str(i): {'x': float(x), 'y': float(y), 'z': float(z), 'chrom': 'chr1', 'start': 100 * i, 'end': 100 * (i + 1), 'lum': 1.}
+             for i, (x, y, z) in enumerate(points)}
+    create_bodies_file('points.bodies.h5', {'cell1': {'A': image}}, origin, res)
+    cte = ChromatinTracingExperiment('points.cte.h5', 'w')
+    cte.set_data_attrs_index(data={'cell1': {'chr1': {'trace1': trace}}}, index=index)
+    config = {'bodies_file': 'points.bodies.h5', 'body': 'A'}
+    dists = bodies.run('cell1', cte, config, np.full((n, 1), np.nan), None)
+    cte.close()
+    return dists[:, 0]
 
 def brute_force_distance(point: np.ndarray, image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> float:
     """ Independent calculation: the smallest distance to all the faces between a body and a background voxel,
