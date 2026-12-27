@@ -1,41 +1,25 @@
 import os
 import numpy as np
 import h5py
-from scipy.spatial.distance import cdist
 from scipy import ndimage
 from scipy.spatial import cKDTree
 from ...cte import ChromatinTracingExperiment
 
-docstring = """ Measure the distance of each spot to a nuclear body.
-There are three methods to calculate the distance:
-- 'closest': the distance to the closest body voxel is taken,
-- 'TSA': the distance is calculated as the average of exp(-d_i / delta),
-  where d_i is the distance to the i-th body voxel and delta is a decay parameter,
-- 'surface': the signed distance to the surface of the voxelised body
-  (> 0 outside, < 0 inside, in the units of 'resolution'; anisotropic voxels allowed). """
+docstring = """ Measure the signed distance of each spot to the surface of a nuclear body.
+The body is the union of its voxels, and the distance is taken to the closest surface.
+It is positive outside the body, negative inside, in the units of the coordinates (um). """
 
 required_keys = {
     'bodies_file': {'type': str},
-    'body': {'type': str},
-    'method': {'type': str}
+    'body': {'type': str}
 }
 
-AVAILABLE_METHODS = ['closest', 'TSA', 'surface']
-
 def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np.ndarray, _) -> np.ndarray:
-    """ Calculate the distance of each spot to the provided nuclear body.
+    """ Calculate the signed distance of each spot to the surface of the provided nuclear body.
     
-    There are three ways to calculate the distance:
-        1) 'closest': the distance to the closest body voxel is taken
-        2) 'TSA': the distance is calculated as
-                    dist = mean_i(exp(-d_i / delta))
-            where d_i is the distance to the i-th body voxel and delta is a decay parameter.
-        3) 'surface': the signed distance from the exact spot position to the surface of the body
-            (the union of its voxels), > 0 outside and < 0 inside. The closest surface is taken,
-            whatever the number of separate bodies in the image.
-    
-    'closest' and 'TSA' round the spot to a voxel and need cubic voxels (one number as 'resolution').
-    'surface' also accepts one voxel size per axis (x, y, z), as in the bodies segmented from the IF images.
+    The body is the union of its voxels, and the distance goes from the exact spot position to the
+    closest surface, whatever the number of separate bodies in the image.
+    It is > 0 outside the body and < 0 inside.
     
     Loci without spots, and all the loci of a cell where the body has no voxels, are left as NaN.
     
@@ -46,12 +30,11 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
         cte (ChromatinTracingExperiment)
         config (dict): configuration dictionary with the following keys:
             - 'bodies_file' (str): path to the HDF5 file containing the bodies data. It must have:
-                * the attribute 'resolution', the voxel size in the units of the CTE coordinates,
+                * the attribute 'resolution', the voxel size in the units of the CTE coordinates
+                  (one number for cubic voxels, or three numbers for x, y, z),
                 * '<cellID>/origin', in voxels, so that voxel index = round(xyz / resolution - origin),
                 * '<cellID>/<body>/bimage', the binary image of the body, with axes x, y, z
             - 'body' (str): name of the body to use
-            - 'method' (str): method to use to calculate the distance, either 'closest', 'TSA' or 'surface'
-            - 'delta' (float, optional): parameter for the TSA method
         feat_arr (np.ndarray): initialized nan-valued array of shape (n_domains, n_traces) to store the feature values
         _*: not used, just to match the function signature
 
@@ -62,18 +45,6 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
     # Unpack the config dictionary
     bodies_h5_file = config['bodies_file']
     body = config['body']
-    method = config['method']
-    
-    # Check that the method is valid
-    if method not in AVAILABLE_METHODS:
-        raise ValueError(f"Invalid method: {method}. Available methods are {AVAILABLE_METHODS}")
-    
-    # If the method is 'TSA', check that the delta parameter is provided
-    if method == 'TSA':
-        try:
-            delta = config['delta']
-        except KeyError:
-            raise ValueError("The 'delta' parameter is required for the TSA method")
     
     # Check that the Bodies file exists
     if not os.path.isfile(bodies_h5_file):
@@ -94,7 +65,7 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
         raise ValueError(f"Body {body} not found in the Bodies HDF5 file for cell {cellID}")
     
     # Get the body data for the cell:
-    #    1) res (float, or np.ndarray[3] for 'surface') - voxel resolution of the image
+    #    1) res (float or np.ndarray[3]) - voxel resolution of the image
     #    2) origin (np.ndarray[3]) - XYZ origins of the body's bounding box, in unit of voxels
     #    3) image (np.ndarray) - binary image of the body
     res = bodies_h5.attrs['resolution']
@@ -104,21 +75,14 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
     # Close the HDF5 file
     bodies_h5.close()
     
-    # 'surface' accepts a per-axis resolution (3,), the other methods assume isotropic voxels
-    if method != 'surface' and np.ndim(res) != 0:
-        raise ValueError(f"Method {method} needs a scalar resolution, got {res}. Use the 'surface' method instead.")
-    
-    # Get the indices of the body voxels, i.e. the foreground
-    body_indices = np.argwhere(image)
-    
     # If there are no body voxels, return the array as it is
-    if body_indices.size == 0:
+    if not image.any():
         return feat_arr
     
-    # For 'surface', collect once the voxels on both sides of the body surface
-    if method == 'surface':
-        res = np.broadcast_to(np.asarray(res, dtype=float), (3,))
-        surface = _surface_voxels(image, origin, res)
+    # Use one voxel size per axis, also if the resolution is a single number
+    res = np.broadcast_to(np.asarray(res, dtype=float), (3,))
+    # Collect once the voxels on both sides of the body surface
+    surface = _surface_voxels(image, origin, res)
     
     # Get the cell data in dictionary format
     cell_data = cte.get_data(cellID)
@@ -146,27 +110,9 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
                 x, y, z = spot_data['x'], spot_data['y'], spot_data['z']
                 start, end = spot_data['start'], spot_data['end']
                 
-                if method == 'surface':
-                    dist = _signed_surface_distance(np.array([x, y, z], dtype=float), image, origin, res, surface)
-                else:
-                    # Map the 3D coordinates to the voxel coordinates
-                    # (we rescale by the voxel resolution and subtract the origin)
-                    crd = np.array([x, y, z]) / res - origin
-                    # Interpolate to closest integer coordinates
-                    crd = np.round(crd).astype(int)
-                
-                    # Calculate the distances to all the body voxels
-                    dists = cdist([crd], body_indices, metric='euclidean').flatten()
-                
-                    # Convert the distances to physical units
-                    dists = dists * res
-                
-                    # If the method is 'closest', take the minimum distance
-                    if method == 'closest':
-                        dist = np.min(dists)
-                    # Otherwise, use a TSA-like approach, i.e. averae of exp(-d/delta)
-                    elif method == 'TSA':
-                        dist = np.mean(np.exp(-dists / delta))
+                # Calculate the signed distance to the surface of the body
+                point = np.array([x, y, z], dtype=float)
+                dist = _signed_surface_distance(point, image, origin, res, surface)
                 
                 # Get the position of the spot in the array using the hash tables
                 i_domain = index_hash[(chrom, start, end)]
@@ -189,7 +135,7 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
 
 
 def _surface_voxels(image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> dict:
-    """ Voxels on both sides of the surface of a binary body image, for the 'surface' method.
+    """ Voxels on both sides of the surface of a binary body image.
     
     The body is the union of its voxels, each a box of size res centred on its voxel centre.
     Its surface is made of the faces shared by a body voxel and a background voxel (face neighbours).

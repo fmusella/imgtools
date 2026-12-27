@@ -88,8 +88,8 @@ class TestBodies(unittest.TestCase):
         scf.add_data_from_cte(cte)
         config = {
             'features': {
-                'A_dist': {'module': 'bodies', 'bodies_file': 'bodies.h5', 'body': 'A', 'method': 'surface'},
-                'Empty_dist': {'module': 'bodies', 'bodies_file': 'bodies.h5', 'body': 'Empty', 'method': 'surface'},
+                'A_dist': {'module': 'bodies', 'bodies_file': 'bodies.h5', 'body': 'A'},
+                'Empty_dist': {'module': 'bodies', 'bodies_file': 'bodies.h5', 'body': 'Empty'},
             },
             'parallel': {'controller': 'serial'}
         }
@@ -111,45 +111,39 @@ class TestBodies(unittest.TestCase):
         cte.close()
         scf.close()
     
-    def test_closest_and_TSA(self) -> None:
-        """ The voxel-based methods, with cubic voxels."""
-        res, origin, delta = 0.4, np.array([10, -4, 3]), 0.5
+    def test_single_number_resolution(self) -> None:
+        """ A file with cubic voxels, where the resolution is a single number."""
+        res, origin = 0.4, np.array([10, -4, 3])
         image = np.zeros((9, 9, 9), dtype=int)
-        image[2:5, 3:6, 1:4] = 1
+        image[2:7, 2:7, 1:6] = 1
         create_bodies_file('bodies.h5', {'cell1': {'A': image}}, origin, res)
         cte, spots = create_cte('test.cte.h5', ['cell1'], (origin - 1) * res, (origin + 10) * res)
-        for method in ['closest', 'TSA']:
-            config = {'bodies_file': 'bodies.h5', 'body': 'A', 'method': method, 'delta': delta}
-            feat_arr = bodies.run('cell1', cte, config, np.full((len(cte.index), 2), np.nan), None)
-            for (_, i_domain, i_trace), points in spots.items():
-                vals = []
-                for point in points:
-                    dists = np.linalg.norm(np.argwhere(image) - np.round(point / res - origin), axis=1) * res
-                    vals.append(dists.min() if method == 'closest' else np.exp(-dists / delta).mean())
-                self.assertAlmostEqual(feat_arr[i_domain, i_trace], np.mean(vals), places=10)
-            self.assertEqual(np.isfinite(feat_arr).sum(), len(spots))
+        feat_arr = bodies.run('cell1', cte, {'bodies_file': 'bodies.h5', 'body': 'A'}, np.full((len(cte.index), 2), np.nan), None)
+        expected = np.full((len(cte.index), 2), np.nan)
+        for (_, i_domain, i_trace), points in spots.items():
+            expected[i_domain, i_trace] = np.mean([brute_force_distance(p, image, origin, np.full(3, res)) for p in points])
+        self.assertTrue(np.nanmin(expected) < 0 < np.nanmax(expected))
+        np.testing.assert_allclose(feat_arr, expected, rtol=0, atol=1e-10)
         cte.close()
     
     def test_errors(self) -> None:
-        """ Missing cell, missing body, unknown method, uneven voxels in the voxel-based methods."""
+        """ Missing file, missing cell, missing body."""
         image = np.ones((3, 3, 3), dtype=int)
         create_bodies_file('bodies.h5', {'cell1': {'A': image}}, np.zeros(3), RES)
         cte, _ = create_cte('test.cte.h5', ['cell1', 'cell2'], np.zeros(3), np.ones(3))
-        for cellID, body, method, message in [
-            ('cell2', 'A', 'surface', 'Cell cell2 not found'),
-            ('cell1', 'B', 'surface', 'Body B not found'),
-            ('cell1', 'A', 'other', 'Invalid method'),
-            ('cell1', 'A', 'closest', 'needs a scalar resolution'),
-            ('cell1', 'A', 'TSA', 'needs a scalar resolution'),
+        for filename, cellID, body, message in [
+            ('other.h5', 'cell1', 'A', 'does not exist'),
+            ('bodies.h5', 'cell2', 'A', 'Cell cell2 not found'),
+            ('bodies.h5', 'cell1', 'B', 'Body B not found'),
         ]:
-            config = {'bodies_file': 'bodies.h5', 'body': body, 'method': method, 'delta': 0.5}
+            config = {'bodies_file': filename, 'body': body}
             with self.assertRaisesRegex(ValueError, message):
                 bodies.run(cellID, cte, config, np.full((len(cte.index), 2), np.nan), None)
         cte.close()
 
 
 def surface_distance(point: tuple, image: np.ndarray, origin: np.ndarray, res: np.ndarray) -> float:
-    """ Distance of a point with the 'surface' method."""
+    """ Signed distance of a point to the surface of the body."""
     surface = bodies._surface_voxels(image, origin, res)
     return bodies._signed_surface_distance(np.array(point, dtype=float), image, origin, res, surface)
 
