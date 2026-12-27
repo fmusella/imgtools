@@ -78,18 +78,35 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
     if not image.any():
         return feat_arr
     
-    # Add one layer of background voxels around the image, so that a body cut by the image border
-    # has a surface there too. The image now starts one voxel earlier, so the origin moves by -1.
+    # Add one layer of background voxels all around the image.
+    # We need it when a body reaches the border of the image: there are no voxels beyond the border,
+    # so the function below would not see where the body ends there.
+    # The new layer shifts all voxel indices by +1 (the old voxel 0 is now voxel 1),
+    # so we subtract 1 from the origin to keep every voxel at the same x, y, z position.
     image = np.pad(image, 1)
     origin = origin - 1
     
-    # Get the voxels on the two sides of the body surface (connectivity=1: voxels touch if they share a face)
-    body_contour = find_boundaries(image, connectivity=1, mode='inner')  # body voxels that touch the background
-    background_contour = find_boundaries(image, connectivity=1, mode='outer')  # background voxels that touch the body
+    # Get two contours, which are next to each other (voxels touch if they share a face, connectivity=1):
+    #   - body contour: the outermost voxels of the body
+    #   - background contour: the first voxels just outside the body
+    #
+    #     . . . . . . . . .
+    #     . . . o o o . . .      #  body contour
+    #     . . o # # # o . .      x  rest of the body
+    #     . o # x x x # o .      o  background contour
+    #     . o # x x x # o .      .  rest of the background
+    #     . . o # # # o . .
+    #     . . . o o o . . .
+    #     . . . . . . . . .
+    #
+    # The surface of the body is the border between # and o.
+    body_contour = find_boundaries(image, connectivity=1, mode='inner')
+    background_contour = find_boundaries(image, connectivity=1, mode='outer')
     
-    # Convert them to the x, y, z coordinates of the voxel centers, shape (n_voxels, 3)
-    body_centers = (np.argwhere(body_contour) + origin) * res
-    background_centers = (np.argwhere(background_contour) + origin) * res
+    # Convert the voxel indices of each contour to x, y, z coordinates, shape (n_voxels, 3).
+    # These are the centers of the contour voxels, not the center of the body.
+    body_contour_xyz = (np.argwhere(body_contour) + origin) * res
+    background_contour_xyz = (np.argwhere(background_contour) + origin) * res
     
     # Get the cell data in dictionary format
     cell_data = cte.get_data(cellID)
@@ -117,18 +134,22 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
                 x, y, z = spot_data['x'], spot_data['y'], spot_data['z']
                 start, end = spot_data['start'], spot_data['end']
                 
-                # Find the voxel of the image that contains the spot, and whether it is a body voxel
+                # Find the voxel that contains the spot, and check if it belongs to the body
+                # (a spot can also be outside the image, and then it is not in the body)
                 point = np.array([x, y, z])
                 voxel = np.rint(point / res - origin).astype(int)
                 in_image = np.all(voxel >= 0) and np.all(voxel < image.shape)
-                inside = in_image and image[tuple(voxel)]
+                in_body = in_image and image[tuple(voxel)]
                 
-                # Calculate the signed distance to the surface of the body:
-                # from inside, the surface is where the background starts; from outside, where the body starts
-                if inside:
-                    dist = - _distance_to_voxels(point, background_centers, res)
+                # Measure to the contour that lies just across the surface:
+                #   - a spot outside goes to the closest body voxel: the surface is where the body starts
+                #   - a spot in the body goes to the closest background voxel: the surface is where the body ends
+                #     (the body contour would be wrong here: the spot would stop at the inner side of the
+                #     contour voxel, one voxel before the surface)
+                if in_body:
+                    dist = - _distance_to_contour(point, background_contour_xyz, res)
                 else:
-                    dist = _distance_to_voxels(point, body_centers, res)
+                    dist = _distance_to_contour(point, body_contour_xyz, res)
                 
                 # Get the position of the spot in the array using the hash tables
                 i_domain = index_hash[(chrom, start, end)]
@@ -150,26 +171,30 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
     return feat_arr
 
 
-def _distance_to_voxels(point: np.ndarray, centers: np.ndarray, res: float | np.ndarray) -> float:
-    """ Distance from a point to the closest of the given voxels, measured to the face of the voxel.
-    
-    Example along one axis, with voxels of 0.1 and a body from 0.45 to 0.75 (centers 0.5, 0.6, 0.7):
-        - point 0.30 is outside. The closest body voxel has center 0.5:
-          0.20 to the center, minus 0.05 (half voxel) = 0.15
-        - point 0.58 is inside. The closest background voxel has center 0.4:
-          0.18 to the center, minus 0.05 (half voxel) = 0.13
+def _distance_to_contour(point: np.ndarray, contour_xyz: np.ndarray, res: float | np.ndarray) -> float:
+    """ Distance from a point to the closest voxel of a contour, measured to the face of the voxel.
 
     Args:
         point (np.ndarray): (3,) x, y, z coordinates of the point
-        centers (np.ndarray): (n_voxels, 3) x, y, z coordinates of the voxel centers
+        contour_xyz (np.ndarray): (n_voxels, 3) x, y, z coordinates of the centers of the contour voxels
         res (float or np.ndarray[3]): voxel size
 
     Returns:
-        (float): distance to the closest voxel
+        (float): distance to the closest voxel of the contour (never negative, run() adds the sign)
     """
-    # Distance to each voxel along x, y, z: the face is half a voxel closer than the center.
-    # It is 0 along an axis if the point is level with the voxel (e.g. at the same height in z).
-    d = np.maximum(np.abs(centers - point) - res / 2, 0)
+    # Distance from the point to the center of each voxel, along x, y, z
+    dist_to_center = np.abs(contour_xyz - point)
     
-    # Combine the three axes, and take the closest voxel
-    return np.sqrt((d ** 2).sum(axis=1)).min()
+    # A voxel is a box, and the surface of the body is at its face, not at its center.
+    # The face is half a voxel closer than the center, so subtract half a voxel.
+    # Example along one axis, with voxel size 0.1:
+    #
+    #     point            face    center
+    #     0.30             0.45     0.50        0.20 (to the center) - 0.05 (half voxel) = 0.15 (to the face)
+    #
+    # If the result is negative, the point is already within the width of the voxel along that axis
+    # (e.g. at the same height in z), so there is no distance to cover along it: set it to 0.
+    dist_to_face = np.maximum(dist_to_center - res / 2, 0)
+    
+    # Combine the three axes (Pythagoras), and take the closest voxel
+    return np.sqrt((dist_to_face ** 2).sum(axis=1)).min()
