@@ -174,6 +174,28 @@ def run(cellID: str, cte: ChromatinTracingExperiment, config: dict, feat_arr: np
 def _distance_to_contour(point: np.ndarray, contour_xyz: np.ndarray, res: float | np.ndarray) -> float:
     """ Distance from a point to the closest voxel of a contour, measured to the face of the voxel.
 
+    The distance is to the face of the voxel, not to its center: the surface of the body is at the face,
+    which is half a voxel closer. It is calculated along x, y, z separately, and then combined.
+
+    Example along x: voxel size 0.1, spot at 0.30, voxel center at 0.50
+
+        spot                face      center      face
+         |                   |          |          |
+        0.30                0.45       0.50       0.55
+
+         |<----- 0.15 ------>|<- 0.05 ->|
+         |<----------- 0.20 ----------->|
+
+        distance to the center = 0.20, minus half a voxel (0.05) = 0.15, the distance to the face
+
+    Example along z: voxel size 0.25, spot at 1.00, voxel center at 1.05
+
+        The voxel goes from 0.925 to 1.175, so the spot is already within its height.
+        distance to the center = 0.05, minus half a voxel (0.125) = -0.075, which is negative:
+        there is no distance to cover along z, so it is set to 0
+
+    Together (same y): sqrt(0.15^2 + 0^2) = 0.15
+
     Args:
         point (np.ndarray): (3,) x, y, z coordinates of the point
         contour_xyz (np.ndarray): (n_voxels, 3) x, y, z coordinates of the centers of the contour voxels
@@ -185,16 +207,8 @@ def _distance_to_contour(point: np.ndarray, contour_xyz: np.ndarray, res: float 
     # Distance from the point to the center of each voxel, along x, y, z
     dist_to_center = np.abs(contour_xyz - point)
     
-    # A voxel is a box, and the surface of the body is at its face, not at its center.
-    # The face is half a voxel closer than the center, so subtract half a voxel.
-    # Example along one axis, with voxel size 0.1:
-    #
-    #     point            face    center
-    #     0.30             0.45     0.50        0.20 (to the center) - 0.05 (half voxel) = 0.15 (to the face)
-    #
-    # If the result is negative, the point is already within the width of the voxel along that axis
-    # (e.g. at the same height in z), so there is no distance to cover along it: set it to 0.
+    # Subtract half a voxel to reach the face, and set negative values to 0 (see the examples above)
     dist_to_face = np.maximum(dist_to_center - res / 2, 0)
     
-    # Combine the three axes (Pythagoras), and take the closest voxel
+    # Combine the three axes, and take the closest voxel
     return np.sqrt((dist_to_face ** 2).sum(axis=1)).min()
