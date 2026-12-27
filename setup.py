@@ -5,7 +5,7 @@ with open("README.md", "r") as fh:
 
 setup(
     name="imgtools",
-    version="0.94",
+    version="0.95",
     author="Francesco Musella",
     author_email="fmusella@g.ucla.edu",
     description="A set of tools for single-cell DNA imaging processing",
@@ -25,6 +25,7 @@ setup(
         'matplotlib>=3.7',
         "trimesh>=3.21.5",
         "scikit-learn>=1.0.2",
+        "scikit-image>=0.20",
         "pydantic>=2.4",
         "statsmodels>=0.13",
         "imbalanced-learn>=0.14",
